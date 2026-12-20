@@ -316,10 +316,11 @@ RSpec.describe "permission event safety" do
   end
 
   it "does not remove dead tracking entries before watchdog cleanup" do
-    object = Object.new
-    reference = WeakRef.new(object)
-    object = nil
+    # Let the referent's stack exit before forcing collection.
+    reference = Thread.new { WeakRef.new(Object.new) }.value
     GC.start
+    expect(reference.weakref_alive?).to be_falsey
+
     pending = notifier.instance_variable_get(:@pending)
     pending[123] = [reference, nil]
 
