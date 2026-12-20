@@ -16,6 +16,24 @@ RSpec.describe "permission event safety" do
     Fanotify::Event.new({raw_mask: mask, fd:, pid:, infos: []}, notifier:)
   end
 
+  # Keep the event off the example stack once the watchdog has observed it.
+  def defer_owned_event(event_reader:, pid_reader:)
+    value = Fanotify::Event.new(
+      {
+        raw_mask: Fanotify::FAN_OPEN_PERM,
+        fd: event_reader.fileno,
+        pid: 123,
+        infos: [{type: Fanotify::Event::INFO_PIDFD, pidfd: pid_reader.fileno,
+                 pidfd_descriptor: pid_reader}],
+        file_descriptor: event_reader
+      },
+      notifier:,
+      own_fds: true
+    )
+    value.defer!
+    yield
+  end
+
   def one_event_then_stop(notifier, value)
     calls = 0
     allow(notifier).to receive(:read_events) do
@@ -260,29 +278,26 @@ RSpec.describe "permission event safety" do
     event_reader, event_writer = IO.pipe
     pid_reader, pid_writer = IO.pipe
     event_fd = event_reader.fileno
-    value = Fanotify::Event.new(
-      {
-        raw_mask: Fanotify::FAN_OPEN_PERM,
-        fd: event_fd,
-        pid: 123,
-        infos: [{type: Fanotify::Event::INFO_PIDFD, pidfd: pid_reader.fileno,
-                 pidfd_descriptor: pid_reader}],
-        file_descriptor: event_reader
-      },
-      notifier:,
-      own_fds: true
-    )
-    value.defer!
-    sleep 0.2 # Let the watchdog observe the event while it is still live.
-    value = nil
+    ticks = Queue.new
+    allow(notifier).to receive(:monotonic_time) do
+      ticks << true
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+    allow(notifier).to receive(:dereference).and_call_original
 
     expect do
+      defer_owned_event(event_reader:, pid_reader:) do
+        Timeout.timeout(1) { 2.times { ticks.pop } }
+        expect(notifier).not_to have_received(:dereference)
+      end
+
       3.times { GC.start }
       Timeout.timeout(1) { sleep 0.01 while notifier.instance_variable_get(:@watchdog)&.alive? }
     end.to output(/garbage collected; allowing/).to_stderr_from_any_process
     expect(handle).to have_received(:respond).with(event_fd, Fanotify::FAN_ALLOW)
     expect([event_reader, pid_reader]).to all(be_closed)
   ensure
+    notifier.close
     event_writer&.close
     pid_writer&.close
   end

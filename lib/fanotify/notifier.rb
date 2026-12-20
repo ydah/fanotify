@@ -366,9 +366,10 @@ module Fanotify
           live = []
           dead = []
           @pending.each do |token, (reference, deadline, _event_fd, _descriptors)|
-            if (event = dereference(reference))
-              live << event if deadline && deadline <= now
-            else
+            if deadline && deadline <= now
+              event = dereference(reference)
+              event ? live << event : dead << token
+            elsif !reference.weakref_alive?
               dead << token
             end
           end
